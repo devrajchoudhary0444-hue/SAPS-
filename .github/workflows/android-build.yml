@@ -30,6 +30,9 @@ jobs:
           set -euo pipefail
           if [ -f app/google-services.json ]; then
             echo "Using existing app/google-services.json in repository."
+          elif [ -f google-services.json ]; then
+            echo "Found google-services.json at repository root; copying to app/google-services.json."
+            cp google-services.json app/google-services.json
           elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             echo "Restoring app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
             printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > app/google-services.json
@@ -37,7 +40,7 @@ jobs:
             echo "Restoring app/google-services.json from GOOGLE_SERVICES_JSON secret."
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
           else
-            echo "::error::Missing app/google-services.json! Download it from Firebase Console (project geometric-orbit-459809-e7 -> Project Settings -> Android app com.aistudio.abhimanyuschool.jylrjk) and add it as GitHub Secret GOOGLE_SERVICES_JSON (raw JSON) or GOOGLE_SERVICES_JSON_BASE64 (base64 encoded), OR commit app/google-services.json to a private repo."
+            echo "::error::app/google-services.json is missing in this GitHub repository. Copy app/google-services.json from your AI Studio project (no Firebase Console needed) and upload it into the app/ folder of your private GitHub repo, OR save it as GitHub secret GOOGLE_SERVICES_JSON."
             exit 1
           fi
           python3 -c '
