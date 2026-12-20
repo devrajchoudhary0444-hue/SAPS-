@@ -8,21 +8,46 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Setup Gradle
+      - name: Set up Android SDK (API 36.1)
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-36.1" "build-tools;36.0.0"
+
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Firebase google-services.json exists
+      - name: Verify Gradle wrapper
+        run: |
+          set -euo pipefail
+          if [ ! -f gradlew ]; then
+            echo "::error::Missing gradlew at repository root."
+            exit 1
+          fi
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "::error::Missing gradle/wrapper/gradle-wrapper.jar. Push the complete gradle/wrapper/ directory from AI Studio."
+            exit 1
+          fi
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+      - name: Ensure Firebase google-services.json exists and is valid
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
@@ -43,28 +68,27 @@ jobs:
             mkdir -p app
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
           else
-            echo "::error::app/google-services.json is missing in this GitHub repository. Copy app/google-services.json from your AI Studio project into the app/ folder of your private GitHub repo (no Firebase Console needed), OR save it as GitHub secret GOOGLE_SERVICES_JSON."
+            echo "::error::app/google-services.json is missing. Copy app/google-services.json from your AI Studio project into the app/ folder of your private GitHub repo, OR save its contents as GitHub secret GOOGLE_SERVICES_JSON (or base64 as GOOGLE_SERVICES_JSON_BASE64)."
             exit 1
           fi
-          python3 -c '
+          python3 - <<'PY'
           import json, sys
-          data = json.load(open("app/google-services.json", "r", encoding="utf-8"))
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
           clients = data.get("client", [])
-          matched = None
-          for c in clients:
-              pkg = c.get("client_info", {}).get("android_client_info", {}).get("package_name")
-              if pkg == "com.aistudio.abhimanyuschool.jylrjk":
-                  matched = c
-                  break
+          matched = next(
+              (c for c in clients if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == "com.aistudio.abhimanyuschool.jylrjk"),
+              None,
+          )
           if not matched:
               print("::error::app/google-services.json does not contain package_name com.aistudio.abhimanyuschool.jylrjk", file=sys.stderr)
               sys.exit(1)
           has_web_client = any(o.get("client_type") == 3 for o in matched.get("oauth_client", []))
           if not has_web_client:
-              print("::error::app/google-services.json is missing OAuth Web Client (client_type: 3) needed to generate R.string.default_web_client_id. Enable Google Sign-In in Firebase Authentication and re-download google-services.json.", file=sys.stderr)
+              print("::error::app/google-services.json is missing OAuth Web Client (client_type: 3) required for R.string.default_web_client_id.", file=sys.stderr)
               sys.exit(1)
-          print("Verified app/google-services.json for com.aistudio.abhimanyuschool.jylrjk with OAuth Web Client (client_type: 3).")
-          '
+          print("Verified app/google-services.json: com.aistudio.abhimanyuschool.jylrjk + OAuth Web Client (client_type: 3).")
+          PY
 
       - name: Ensure debug keystore exists for debugConfig
         env:
@@ -92,25 +116,54 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-          echo "Verifying debug.keystore:"
-          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias name:|SHA1:|SHA256:"
+          SHA_INFO=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias name:|SHA1:|SHA256:")
+          echo "$SHA_INFO"
+          {
+            echo "### Debug Keystore Fingerprint"
+            echo '```'
+            echo "$SHA_INFO"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare optional .env secrets
         env:
           INITIAL_ADMIN_PASSCODE: ${{ secrets.INITIAL_ADMIN_PASSCODE }}
         run: |
+          set -euo pipefail
           if [ -n "$INITIAL_ADMIN_PASSCODE" ]; then
             printf 'INITIAL_ADMIN_PASSCODE=%s\n' "$INITIAL_ADMIN_PASSCODE" > .env
+            echo "Configured INITIAL_ADMIN_PASSCODE from GitHub secret."
+          elif [ -f .env.example ]; then
+            echo "No INITIAL_ADMIN_PASSCODE secret set; using .env.example fallback."
+          else
+            printf 'INITIAL_ADMIN_PASSCODE=SET_IN_AI_STUDIO_SECRETS\n' > .env.example
+            echo "Created default .env.example placeholder."
           fi
 
       - name: Build Debug APK and Debug AAB
         run: |
-          chmod +x gradlew
-          ./gradlew :app:assembleDebug :app:bundleDebug --no-daemon
+          set -euo pipefail
+          ./gradlew :app:assembleDebug :app:bundleDebug --no-daemon --stacktrace
 
       - name: Verify generated debug outputs
         run: |
-          ls -lh app/build/outputs/apk/debug/app-debug.apk app/build/outputs/bundle/debug/app-debug.aab
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          AAB="app/build/outputs/bundle/debug/app-debug.aab"
+          for f in "$APK" "$AAB"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Expected output missing or empty: $f"
+              exit 1
+            fi
+          done
+          APK_BYTES=$(wc -c < "$APK")
+          AAB_BYTES=$(wc -c < "$AAB")
+          ls -lh "$APK" "$AAB"
+          {
+            echo "### Generated Debug Artifacts"
+            echo "- \`app-debug.apk\`: ${APK_BYTES} bytes"
+            echo "- \`app-debug.aab\`: ${AAB_BYTES} bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
@@ -126,19 +179,27 @@ jobs:
           path: app/build/outputs/bundle/debug/app-debug.aab
           if-no-files-found: error
 
-      - name: Build Release APK and AAB (when upload keystore secrets are configured)
+      - name: Build Release APK and AAB (optional, requires upload keystore secrets)
         env:
           UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > my-upload-key.jks
             export KEYSTORE_PATH="$PWD/my-upload-key.jks"
-            ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon
+            ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+            for f in app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab; do
+              if [ ! -s "$f" ]; then
+                echo "::error::Expected release output missing or empty: $f"
+                exit 1
+              fi
+            done
+            ls -lh app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab
             echo "RELEASE_BUILT=true" >> "$GITHUB_ENV"
           else
-            echo "Skipping release build: add UPLOAD_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD secrets in GitHub to produce signed release artifacts."
+            echo "Skipping release build: configure UPLOAD_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD secrets to produce signed release artifacts."
           fi
 
       - name: Upload Release APK
